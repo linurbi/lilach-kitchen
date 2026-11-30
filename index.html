@@ -12,7 +12,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@400;500;700&family=Amatic+SC:wght@400;700&family=Gveret+Levin&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=65">
+<link rel="stylesheet" href="style.css?v=67">
 </head>
 <body>
 
@@ -42,6 +42,7 @@
       <nav class="tabs">
         <button type="button" id="libraryBtn" class="tab on">תוכן העניינים</button>
         <button type="button" id="listBtn" class="tab">רשימת קניות <span id="listCount" class="count">0</span></button>
+        <button type="button" id="authBtn" class="tab auth-btn" hidden>כניסה לעריכה</button>
       </nav>
     </div>
   </header>
@@ -57,12 +58,16 @@
           <input id="searchInput" type="search" placeholder="חיפוש מתכון או מרכיב">
         </label>
         <nav id="categories" class="chapters"></nav>
+        <button type="button" id="addNew" class="btn-line add-new edit-only">+ הוספת מתכון</button>
       </div>
       <div id="featured"></div>
       <div id="sections"></div>
+      <div id="manage" class="manage edit-only"></div>
     </section>
 
     <section id="view-recipe" hidden></section>
+
+    <section id="view-edit" class="sheet" hidden></section>
 
     <section id="view-list" class="sheet" hidden>
       <p class="running">לקראת הקנייה</p>
@@ -99,7 +104,9 @@
 
 <div id="toast" class="toast" hidden></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="cloud-config.js?v=1"></script>
 <script src="recipes.js?v=2"></script>
-<script src="app.js?v=27"></script>
+<script src="app.js?v=29"></script>
 </body>
 </html>

@@ -1,6 +1,8 @@
 (function () {
-  const recipes = window.RECIPES || [];
+  const baseRecipes = window.RECIPES || [];
+  let recipes = baseRecipes;
   const storageKey = "lilach-book-v1";
+  const cacheKey = "lilach-book-cache-v2";
   const CATEGORY_ORDER = ["עוגות", "עוגיות", "קינוחים", "מאפים", "בשר ועוף", "דגים", "מרקים", "סלטים", "תבשילים", "תוספות", "פסח", "עוד מהמטבח"];
   const AISLES = [
     ["ירקות ופירות", /בצל|עגבנ|פלפל|חציל|קישוא|גזר|תפוח|תפוז|פטרי|שום|לימון|כרוב|חסה|נענע|פטרוז|כוסבר|תמר|אוכמנ|שזיף|משמש|רימון|תות|סלק|קינוא|מלפפון|תרד|תפו"א|תפוחי אדמה/],
@@ -9,17 +11,14 @@
     ["מזווה", /קמח|סוכר|שמן|אורז|קקאו|שוקולד|קוסקוס|פסטה|אטרי|חומוס|עדש|שמר|סולת|טחינה|דבש|וניל|אבקת|מלח|כמון|פפריק|כורכום|קינמון|קורנפלור|פודינג|אפייה|פירורי|אגוז|שקד|פרג|קוקוס|שומשום|ריבה|מצה|ביסקוו|פתי בר/]
   ];
   const AISLE_ORDER = AISLES.map(function (a) { return a[0]; }).concat(["שונות"]);
-  const ordered = CATEGORY_ORDER.reduce(function (acc, c) {
-    return acc.concat(recipes.filter(function (r) { return r.category === c; }));
-  }, []);
-  const bookPage = {};
-  ordered.forEach(function (r, i) { bookPage[r.id] = i + 1; });
   const UNITS = ["ק\"ג", "קג", "קילו", "גרם", "גר'", "גר’", "גר", "מ\"ל", "מל", "ליטר", "כפות", "כף", "כפיות", "כפית", "כוסות", "כוס", "חב'", "שיני", "שן"];
+  let ordered = [];
+  let bookPage = {};
 
   const $ = function (id) { return document.getElementById(id); };
   const els = {
     cover: $("cover"), app: $("app"),
-    library: $("view-library"), recipe: $("view-recipe"), list: $("view-list"),
+    library: $("view-library"), recipe: $("view-recipe"), list: $("view-list"), edit: $("view-edit"), manage: $("manage"),
     categories: $("categories"), featured: $("featured"), sections: $("sections"),
     search: $("searchInput"), count: $("listCount"),
     picked: $("picked"), shop: $("shop"),
@@ -32,6 +31,120 @@
   let draftTimes = 1;
   let photoIndex = 0;
   let store = load();
+
+  /* ---------- Cloud: Supabase keeps the book's edits; the device keeps a copy for offline reading ---------- */
+  const cfg = window.CLOUD || {};
+  const sb = cfg.url && cfg.key && window.supabase ? window.supabase.createClient(cfg.url, cfg.key) : null;
+  let session = null;
+  let ready = !sb;
+  let edits = loadCache();
+  let editPhoto;
+
+  function normalizeEdits(s) {
+    return {
+      removed: s.removed || {},
+      changed: s.changed || {},
+      added: Array.isArray(s.added) ? s.added : [],
+      photos: s.photos || {}
+    };
+  }
+  function loadCache() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(cacheKey) || "null");
+      if (saved) return normalizeEdits(saved);
+    } catch (error) { /* ignore a broken cache */ }
+    return normalizeEdits({});
+  }
+  function cacheEdits() {
+    try { localStorage.setItem(cacheKey, JSON.stringify(edits)); } catch (error) { /* private mode */ }
+  }
+
+  function rebuild() {
+    recipes = baseRecipes
+      .filter(function (r) { return !edits.removed[r.id]; })
+      .map(function (r) { return edits.changed[r.id] ? Object.assign({}, r, edits.changed[r.id]) : r; })
+      .concat(edits.added.map(function (r) {
+        return Object.assign({ page: 0, notebook: "", photos: [], ai: "", mine: true }, r);
+      }));
+    ordered = CATEGORY_ORDER.reduce(function (acc, c) {
+      return acc.concat(recipes.filter(function (r) { return r.category === c; }));
+    }, []);
+    bookPage = {};
+    ordered.forEach(function (r, i) { bookPage[r.id] = i + 1; });
+  }
+
+  function loadRemote() {
+    if (!sb) return Promise.resolve();
+    return sb.from("recipe_book").select("*").then(function (res) {
+      if (res.error) throw res.error;
+      const next = normalizeEdits({});
+      res.data.forEach(function (row) {
+        if (!row.base) next.added.push(Object.assign({ id: row.id }, row.data));
+        else {
+          if (row.removed) next.removed[row.id] = true;
+          if (row.data) next.changed[row.id] = row.data;
+        }
+        if (row.photo_url) next.photos[row.id] = row.photo_url;
+      });
+      edits = next;
+      cacheEdits();
+      rebuild();
+    }).catch(function () { /* offline: keep the last saved copy */ });
+  }
+
+  function pickFields(r) {
+    return { name: r.name, category: r.category, ingredients: r.ingredients, steps: r.steps };
+  }
+
+  /* Writes the current state of one recipe to the cloud. */
+  function persist(id) {
+    const added = edits.added.find(function (r) { return r.id === id; });
+    let op;
+    if (added) {
+      op = sb.from("recipe_book").upsert({ id: id, base: false, removed: false, data: pickFields(added), photo_url: edits.photos[id] || null });
+    } else if (id.indexOf("u-") === 0) {
+      op = sb.from("recipe_book").delete().eq("id", id);
+    } else {
+      op = sb.from("recipe_book").upsert({ id: id, base: true, removed: !!edits.removed[id], data: edits.changed[id] || null, photo_url: edits.photos[id] || null });
+    }
+    return op.then(function (res) {
+      if (res.error) throw res.error;
+      return true;
+    });
+  }
+
+  /* Applies a change, saves it to the cloud, and keeps it only if the save worked. */
+  function commit(id, change) {
+    if (!sb || !session) { toast("צריך להתחבר כדי לערוך"); return Promise.resolve(false); }
+    const prev = JSON.parse(JSON.stringify(edits));
+    change(edits);
+    return persist(id).then(function () {
+      cacheEdits();
+      rebuild();
+      return true;
+    }, function () {
+      edits = prev;
+      toast("לא הצלחנו לשמור. בדקו את החיבור ונסו שוב");
+      return false;
+    });
+  }
+
+  function uploadPhoto(id, dataUrl) {
+    const path = id + "-" + Date.now() + ".jpg";
+    return fetch(dataUrl)
+      .then(function (r) { return r.blob(); })
+      .then(function (blob) { return sb.storage.from("photos").upload(path, blob, { contentType: "image/jpeg" }); })
+      .then(function (res) {
+        if (res.error) throw res.error;
+        return sb.storage.from("photos").getPublicUrl(path).data.publicUrl;
+      });
+  }
+
+  function updateAuthUI() {
+    document.body.classList.toggle("can-edit", !!session);
+    const b = $("authBtn");
+    if (b) b.textContent = session ? "יציאה מעריכה" : "כניסה לעריכה";
+  }
 
   function load() {
     try {
@@ -224,12 +337,18 @@
       document.body.classList.remove("is-recipe", "is-library");
       return;
     }
+    const recipeMatch = hash.match(/^#\/recipe\/([\w-]+)/);
+    const editMatch = hash.match(/^#\/edit\/([\w-]+)/);
+    const loginView = hash.indexOf("#/login") === 0;
+    if (ready && (editMatch || loginView) && !sb) { go("#/"); return; }
+    if (ready && editMatch && !session) { go("#/login"); return; }
+    if (ready && loginView && session) { go("#/"); return; }
     els.cover.hidden = true;
     els.app.hidden = false;
-    const recipeMatch = hash.match(/^#\/recipe\/([\w-]+)/);
-    const view = recipeMatch ? "recipe" : hash.indexOf("#/list") === 0 ? "list" : "library";
+    const view = recipeMatch ? "recipe" : (editMatch || loginView) ? "edit" : hash.indexOf("#/list") === 0 ? "list" : "library";
     els.library.hidden = view !== "library";
     els.recipe.hidden = view !== "recipe";
+    els.edit.hidden = view !== "edit";
     document.body.classList.toggle("is-recipe", view === "recipe");
     document.body.classList.toggle("is-library", view === "library");
     els.list.hidden = view !== "list";
@@ -241,6 +360,7 @@
       photoIndex = 0;
       renderRecipe(recipeMatch[1]);
     }
+    if (view === "edit") { if (loginView) renderLogin(); else renderEditor(editMatch[1]); }
     if (view === "list") renderList();
     window.scrollTo(0, 0);
   }
@@ -291,6 +411,17 @@
       "</section>";
     }).join("");
     els.sections.innerHTML = html || "<p class=\"empty\">לא נמצאו מתכונים. אפשר לנסות מילה אחרת.</p>";
+    renderManage();
+  }
+
+  /* Recipes removed from the book; only shown to someone who is signed in to edit. */
+  function renderManage() {
+    const removed = baseRecipes.filter(function (r) { return edits.removed[r.id]; });
+    els.manage.innerHTML = removed.length
+      ? "<h4 class=\"manage-title\">מתכונים שהוסרו מהספר</h4>" + removed.map(function (r) {
+          return "<div class=\"removed-row\"><span>" + esc(r.name) + "</span><button type=\"button\" class=\"btn-line\" data-restore=\"" + r.id + "\">החזרה לספר</button></div>";
+        }).join("")
+      : "";
   }
 
   function recipeHeading(name) {
@@ -324,15 +455,16 @@
 
     let photoSrc = "";
     let footer = "<footer class=\"recipe-foot\"></footer>";
-    if (recipe.photos.length || recipe.ai) {
-      photoSrc = recipe.photos.length ? food(recipe.photos[photoIndex] || recipe.photos[0]) : "images/" + recipe.ai;
-      const thumbs = recipe.photos.length > 1
+    const mine = edits.photos[id];
+    if (mine || recipe.photos.length || recipe.ai) {
+      photoSrc = mine || (recipe.photos.length ? food(recipe.photos[photoIndex] || recipe.photos[0]) : "images/" + recipe.ai);
+      const thumbs = !mine && recipe.photos.length > 1
         ? "<div class=\"thumbs\">" + recipe.photos.map(function (p, i) {
           return "<button type=\"button\" data-photo=\"" + i + "\" class=\"" + (i === photoIndex ? "on" : "") + "\"><img src=\"" + food(p) + "\" alt=\"\"></button>";
         }).join("") + "</div>"
         : "";
       footer = "<footer class=\"recipe-foot\">" +
-        (recipe.photos.length ? "" : "<span class=\"photo-caption\">תמונה להמחשה</span>") + thumbs + "</footer>";
+        (mine || recipe.photos.length ? "" : "<span class=\"photo-caption\">תמונה להמחשה</span>") + thumbs + "</footer>";
     }
 
     const index = ordered.findIndex(function (r) { return r.id === id; });
@@ -347,12 +479,13 @@
           (photoSrc ? "<div class=\"photo-bleed\" aria-hidden=\"true\"></div><div class=\"photo-layer\" role=\"img\" aria-label=\"" + esc(heading.title) + "\"></div>" : "") +
           "<header class=\"recipe-head\">" +
             "<div class=\"recipe-intro\">" +
-              "<p class=\"from-notebook\">מהמחברת של לילך</p>" +
+              "<p class=\"from-notebook\">" + (recipe.mine ? "נוסף לספר" : "מהמחברת של לילך") + "</p>" +
               "<h1 class=\"recipe-title\">" + esc(heading.title) + "</h1>" +
               (heading.sub ? "<p class=\"recipe-sub\">" + rich(heading.sub) + "</p>" : "") +
               "<div class=\"recipe-tools\">" +
                 "<div class=\"qty-step\"><button type=\"button\" id=\"more\" aria-label=\"יותר\">+</button><output id=\"times\">" + timesLabel(times) + "</output><button type=\"button\" id=\"less\" aria-label=\"פחות\">−</button></div>" +
                 (recipe.notebook ? "<button type=\"button\" class=\"notebook-link\" id=\"openNotebook\">עמוד " + recipe.page + "</button>" : "") +
+                "<button type=\"button\" class=\"notebook-link edit-only\" id=\"editRecipe\">עריכה</button>" +
             "<button type=\"button\" id=\"addRecipe\" class=\"btn" + (picked ? " added" : "") + "\">" + (picked ? "✓ ברשימת הקניות" : "הוספה לרשימת הקניות") + "</button>" +
               "</div>" +
             "</div>" +
@@ -391,6 +524,7 @@
       renderRecipe(id);
     };
     if (recipe.notebook) $("openNotebook").onclick = function () { openLightbox(notebook(recipe)); };
+    $("editRecipe").onclick = function () { go("#/edit/" + id); };
   }
 
   function timesLabel(times) { return times === 1 ? "רגילה" : times < 1 ? "חצי" : "פי " + times; }
@@ -442,7 +576,7 @@
     els.picked.innerHTML = ids.map(function (id) {
       const r = byId(id);
       return "<div class=\"chosen\">" +
-        "<div class=\"dot\">" + (r.photos.length ? "<img src=\"" + food(r.photos[0]) + "\" alt=\"\">" : r.ai ? "<img src=\"images/" + r.ai + "\" alt=\"\">" : "") + "</div>" +
+        "<div class=\"dot\">" + (edits.photos[id] ? "<img src=\"" + edits.photos[id] + "\" alt=\"\">" : r.photos.length ? "<img src=\"" + food(r.photos[0]) + "\" alt=\"\">" : r.ai ? "<img src=\"images/" + r.ai + "\" alt=\"\">" : "") + "</div>" +
         "<div><button type=\"button\" data-open=\"" + id + "\"><strong>" + esc(r.name) + "</strong></button>" +
         "<div class=\"controls\"><span class=\"mini\"><button type=\"button\" data-inc=\"" + id + "\" aria-label=\"יותר\">+</button><b>" + timesLabel(store.picks[id]) + "</b><button type=\"button\" data-dec=\"" + id + "\" aria-label=\"פחות\">−</button></span>" +
         "<button type=\"button\" class=\"remove\" data-remove=\"" + id + "\">הסרה</button></div></div>" +
@@ -472,11 +606,190 @@
     }).join("\n\n");
   }
 
+  /* ---------- Editor ---------- */
+  function cleanLines(list) {
+    return (list || []).map(function (line) { return String(line).trim(); }).filter(Boolean);
+  }
+
+  /* Shrinks a chosen photo so it stays light on a phone. */
+  function readPhoto(file) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onerror = reject;
+      reader.onload = function () {
+        const img = new Image();
+        img.onerror = reject;
+        img.onload = function () {
+          const scale = Math.min(1, 1400 / Math.max(img.width, img.height));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.round(img.width * scale);
+          canvas.height = Math.round(img.height * scale);
+          canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL("image/jpeg", 0.82));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function renderLogin() {
+    els.edit.innerHTML =
+      "<p class=\"running\">כניסה</p>" +
+      "<h2 class=\"sheet-title\">כניסה לעריכה</h2>" +
+      "<span class=\"hair\"></span>" +
+      "<form id=\"loginForm\" class=\"edit-form\" autocomplete=\"on\">" +
+        "<label class=\"field\"><span>אימייל</span><input id=\"lEmail\" type=\"email\" autocomplete=\"username\" dir=\"ltr\"></label>" +
+        "<label class=\"field\"><span>סיסמה</span><input id=\"lPass\" type=\"password\" autocomplete=\"current-password\" dir=\"ltr\"></label>" +
+        "<p id=\"loginError\" class=\"login-error\"></p>" +
+        "<div class=\"edit-actions\">" +
+          "<button type=\"submit\" class=\"btn\">כניסה</button>" +
+          "<button type=\"button\" id=\"loginCancel\" class=\"btn-line\">ביטול</button>" +
+        "</div>" +
+      "</form>";
+    $("loginCancel").onclick = function () { go("#/"); };
+    $("loginForm").onsubmit = function (event) {
+      event.preventDefault();
+      $("loginError").textContent = "";
+      sb.auth.signInWithPassword({ email: $("lEmail").value.trim(), password: $("lPass").value }).then(function (res) {
+        if (res.error) { $("loginError").textContent = "האימייל או הסיסמה לא נכונים"; return; }
+        session = res.data.session;
+        updateAuthUI();
+        toast("נכנסתם לעריכה");
+        go("#/");
+      });
+    };
+  }
+
+  function renderEditor(param) {
+    const isNew = param === "new";
+    const recipe = isNew
+      ? { id: "", name: "", category: filter || "עוד מהמטבח", ingredients: [], steps: [], photos: [], ai: "" }
+      : byId(param);
+    if (!recipe) { go("#/"); return; }
+    const original = !isNew && !recipe.mine ? baseRecipes.find(function (r) { return r.id === recipe.id; }) : null;
+    const canRestore = !!original && (!!edits.changed[recipe.id] || !!edits.photos[recipe.id]);
+    editPhoto = undefined;
+
+    els.edit.innerHTML =
+      "<p class=\"running\">" + (isNew ? "מתכון חדש" : "עריכה") + "</p>" +
+      "<h2 class=\"sheet-title\">" + (isNew ? "הוספת מתכון" : "עריכת מתכון") + "</h2>" +
+      "<span class=\"hair\"></span>" +
+      "<form id=\"editForm\" class=\"edit-form\" autocomplete=\"off\">" +
+        "<label class=\"field\"><span>שם המתכון</span><input id=\"fName\" type=\"text\" value=\"" + esc(recipe.name) + "\"></label>" +
+        "<label class=\"field\"><span>קטגוריה</span><select id=\"fCat\">" + CATEGORY_ORDER.map(function (c) {
+          return "<option" + (c === recipe.category ? " selected" : "") + ">" + esc(c) + "</option>";
+        }).join("") + "</select></label>" +
+        "<label class=\"field\"><span>מצרכים</span><small>שורה לכל מצרך. שורה שמסתיימת בנקודתיים (למשל «לבצק:») הופכת לכותרת של קבוצה.</small><textarea id=\"fIng\" rows=\"9\">" + esc(recipe.ingredients.join("\n")) + "</textarea></label>" +
+        "<label class=\"field\"><span>אופן ההכנה</span><small>שורה לכל שלב, אפשר בלי מספרים.</small><textarea id=\"fSteps\" rows=\"10\">" + esc(recipe.steps.join("\n")) + "</textarea></label>" +
+        "<div class=\"field\"><span>תמונה</span><div id=\"photoBox\" class=\"photo-box\"></div>" +
+          "<div class=\"edit-photo-actions\"><label class=\"btn-line\">בחירת תמונה<input type=\"file\" id=\"fPhoto\" accept=\"image/*\" hidden></label>" +
+          "<button type=\"button\" id=\"photoClear\" class=\"btn-line\">הסרת התמונה שלי</button></div></div>" +
+        "<div class=\"edit-actions\">" +
+          "<button type=\"submit\" class=\"btn\">שמירה</button>" +
+          "<button type=\"button\" id=\"editCancel\" class=\"btn-line\">ביטול</button>" +
+          (canRestore ? "<button type=\"button\" id=\"editRestore\" class=\"btn-line\">חזרה למקור</button>" : "") +
+          (isNew ? "" : "<button type=\"button\" id=\"editDelete\" class=\"btn-line danger\">" + (recipe.mine ? "מחיקת המתכון" : "הסרה מהספר") + "</button>") +
+        "</div>" +
+      "</form>";
+
+    function currentPhoto() { return editPhoto !== undefined ? editPhoto : (edits.photos[recipe.id] || ""); }
+    function originalPhoto() {
+      if (recipe.photos && recipe.photos.length) return food(recipe.photos[0]);
+      return recipe.ai ? "images/" + recipe.ai : "";
+    }
+    function showPhoto() {
+      const mine = currentPhoto();
+      const src = mine || originalPhoto();
+      $("photoBox").innerHTML = src ? "<img alt=\"\">" : "<p class=\"none\">אין תמונה עדיין.</p>";
+      if (src) $("photoBox").querySelector("img").src = src;
+      $("photoClear").hidden = !mine;
+    }
+    showPhoto();
+
+    $("fPhoto").onchange = function (event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      readPhoto(file).then(function (data) { editPhoto = data; showPhoto(); }, function () { toast("לא הצלחנו לקרוא את התמונה"); });
+      event.target.value = "";
+    };
+    $("photoClear").onclick = function () { editPhoto = ""; showPhoto(); };
+
+    $("editCancel").onclick = function () { go(isNew ? "#/" : "#/recipe/" + recipe.id); };
+
+    $("editForm").onsubmit = function (event) {
+      event.preventDefault();
+      const name = $("fName").value.trim();
+      if (!name) { toast("צריך לכתוב שם למתכון"); $("fName").focus(); return; }
+      const data = {
+        name: name,
+        category: $("fCat").value,
+        ingredients: cleanLines($("fIng").value.split(/\r?\n/)),
+        steps: cleanLines($("fSteps").value.split(/\r?\n/))
+      };
+      const id = isNew ? "u-" + Date.now().toString(36) : recipe.id;
+      const photoStep = editPhoto === undefined ? Promise.resolve(null)
+        : editPhoto ? uploadPhoto(id, editPhoto)
+        : Promise.resolve("");
+      photoStep.then(function (url) {
+        return commit(id, function (e) {
+          if (isNew) e.added.push(Object.assign({ id: id }, data));
+          else if (recipe.mine) {
+            const i = e.added.findIndex(function (r) { return r.id === id; });
+            e.added[i] = Object.assign({ id: id }, data);
+          } else {
+            const same = original.name === data.name && original.category === data.category &&
+              JSON.stringify(cleanLines(original.ingredients)) === JSON.stringify(data.ingredients) &&
+              JSON.stringify(cleanLines(original.steps)) === JSON.stringify(data.steps);
+            if (same) delete e.changed[id]; else e.changed[id] = data;
+          }
+          if (url !== null) { if (url) e.photos[id] = url; else delete e.photos[id]; }
+        });
+      }).then(function (ok) {
+        if (ok) { toast("נשמר"); go("#/recipe/" + id); }
+      }, function () { toast("העלאת התמונה נכשלה"); });
+    };
+
+    if (canRestore) {
+      $("editRestore").onclick = function () {
+        if (!confirm("להחזיר את המתכון והתמונה למצב המקורי?")) return;
+        commit(recipe.id, function (e) { delete e.changed[recipe.id]; delete e.photos[recipe.id]; })
+          .then(function (ok) { if (ok) go("#/recipe/" + recipe.id); });
+      };
+    }
+
+    if (!isNew) {
+      $("editDelete").onclick = function () {
+        if (recipe.mine) {
+          if (!confirm("למחוק את המתכון לצמיתות?")) return;
+          commit(recipe.id, function (e) {
+            e.added = e.added.filter(function (r) { return r.id !== recipe.id; });
+            delete e.photos[recipe.id];
+          }).then(function (ok) {
+            if (!ok) return;
+            delete store.picks[recipe.id];
+            save();
+            go("#/");
+          });
+        } else {
+          if (!confirm("להסיר את המתכון מהספר? אפשר להחזיר אותו מהרשימה בתחתית תוכן העניינים.")) return;
+          commit(recipe.id, function (e) { e.removed[recipe.id] = true; }).then(function (ok) {
+            if (ok) { toast("המתכון הוסר"); go("#/"); }
+          });
+        }
+      };
+    }
+  }
+
   /* ---------- Events ---------- */
   $("openBook").onclick = function () { go("#/"); };
   $("homeBtn").onclick = function () { filter = ""; query = ""; els.search.value = ""; go("#/"); };
   $("libraryBtn").onclick = function () { go("#/"); };
   $("listBtn").onclick = function () { go("#/list"); };
+  $("authBtn").onclick = function () {
+    if (!session) { go("#/login"); return; }
+    sb.auth.signOut().then(function () { toast("יצאתם ממצב עריכה"); go("#/"); });
+  };
 
   els.search.addEventListener("input", function () {
     query = els.search.value.trim().toLowerCase();
@@ -485,6 +798,14 @@
 
   document.addEventListener("click", function (event) {
     const t = event.target;
+    if (t.closest("#addNew")) { go("#/edit/new"); return; }
+    const restore = t.closest("[data-restore]");
+    if (restore) {
+      commit(restore.dataset.restore, function (e) { delete e.removed[restore.dataset.restore]; }).then(function (ok) {
+        if (ok) { renderLibrary(); toast("המתכון חזר לספר"); }
+      });
+      return;
+    }
     const toggle = t.closest("[data-toggle]");
     if (toggle) {
       const name = toggle.getAttribute("data-toggle");
@@ -557,12 +878,31 @@
   document.addEventListener("keydown", function (event) { if (event.key === "Escape" && !els.lightbox.hidden) closeLightbox(); });
   window.addEventListener("hashchange", route);
 
-document.addEventListener("keydown", function (e) {
-  if (els.recipe.hidden || (e.target.closest && e.target.closest("input, textarea"))) return;
-  const button = document.getElementById(e.key === "ArrowLeft" ? "nextRecipe" : e.key === "ArrowRight" ? "prevRecipe" : "");
-  if (button && !button.disabled) { e.preventDefault(); button.click(); }
-});
+  document.addEventListener("keydown", function (e) {
+    if (els.recipe.hidden || (e.target.closest && e.target.closest("input, textarea"))) return;
+    const button = document.getElementById(e.key === "ArrowLeft" ? "nextRecipe" : e.key === "ArrowRight" ? "prevRecipe" : "");
+    if (button && !button.disabled) { e.preventDefault(); button.click(); }
+  });
 
+  /* ---------- Start ---------- */
+  rebuild();
   save();
+  $("authBtn").hidden = !sb;
+  updateAuthUI();
   route();
+  if (sb) {
+    sb.auth.onAuthStateChange(function (event, s) {
+      session = s;
+      updateAuthUI();
+      if (ready && !s && /^#\/(edit|login)/.test(location.hash)) go("#/");
+    });
+    sb.auth.getSession()
+      .then(function (res) { session = res.data.session; }, function () { session = null; })
+      .then(loadRemote)
+      .then(function () {
+        ready = true;
+        updateAuthUI();
+        route();
+      });
+  }
 })();
